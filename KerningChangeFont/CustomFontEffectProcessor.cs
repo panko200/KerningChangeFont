@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Numerics;
 using System.Windows.Media;
 using SharpGen.Runtime;
@@ -20,10 +20,13 @@ namespace KerningChangeFont
         readonly CustomFontEffect effectItem;
         ID2D1Image? input;
 
-        // 表示名（WPF名） → DirectWriteのファミリー名 のキャッシュ
-        // 例: "モボ-Bold" → "モボ", "不知火 EB" → "不知火"
-        static Dictionary<string, string>? cachedDisplayToDwFamily;
-        static string[]? cachedFonts;
+        readonly IDWriteFactory7 dwriteFactory;
+
+        private static readonly Lazy<(Dictionary<string, string> DisplayToDwFamily, string[] Fonts)> _fontCache
+            = new(BuildFontCache, LazyThreadSafetyMode.ExecutionAndPublication);
+
+        static Dictionary<string, string> CachedDisplayToDwFamily => _fontCache.Value.DisplayToDwFamily;
+        static string[] CachedFonts => _fontCache.Value.Fonts;
 
         public ID2D1Image Output { get; }
 
@@ -36,19 +39,14 @@ namespace KerningChangeFont
             Output = wrap.Output;
             disposer.Collect(Output);
 
-            if (cachedDisplayToDwFamily == null) InitializeFonts();
+            dwriteFactory = DWrite.DWriteCreateFactory<IDWriteFactory7>();
+            disposer.Collect(dwriteFactory);
         }
 
-        /// <summary>
-        /// 起動時に1回だけ実行。
-        /// WPF表示名 と DirectWriteファミリー名 の対応表を作る。
-        /// </summary>
-        private static void InitializeFonts()
+        private static (Dictionary<string, string>, string[]) BuildFontCache()
         {
             try
             {
-                // Step1: DirectWriteのシステムコレクションを走査し、
-                //        フルネーム → DWファミリー名 の逆引きマップを作る
                 var fullNameToDwFamily = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
                 using (var factory = DWrite.DWriteCreateFactory<IDWriteFactory7>())
@@ -59,7 +57,6 @@ namespace KerningChangeFont
                         using var dwFamily = collection.GetFontFamily(fi);
                         using var familyNames = dwFamily.FamilyNames;
 
-                        // DWファミリー名（ja→en→先頭）
                         string? dwFamilyName = null;
                         if (familyNames.FindLocaleName("ja-jp", out int jaIdx))
                             dwFamilyName = familyNames.GetString(jaIdx);
@@ -70,11 +67,9 @@ namespace KerningChangeFont
 
                         if (string.IsNullOrEmpty(dwFamilyName)) continue;
 
-                        // ファミリー自体もフルネームとして登録
                         if (!fullNameToDwFamily.ContainsKey(dwFamilyName))
                             fullNameToDwFamily[dwFamilyName] = dwFamilyName;
 
-                        // 各フォントのフルネームを登録
                         for (int fj = 0; fj < dwFamily.FontCount; fj++)
                         {
                             try
@@ -102,8 +97,6 @@ namespace KerningChangeFont
                     }
                 }
 
-                // Step2: WPFのFontFamilyから表示名を収集し、
-                //        フルネーム逆引きマップと照合してDWファミリー名を紐付ける
                 var displayToDwFamily = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
                 foreach (var fontFamily in Fonts.SystemFontFamilies)
@@ -130,38 +123,30 @@ namespace KerningChangeFont
                             || faceName.Equals("標準", StringComparison.OrdinalIgnoreCase)
                             || faceName.Equals("Normal", StringComparison.OrdinalIgnoreCase);
 
-                        // WPF表示名（フェイス込み）を作る
                         string displayName = isRegular
                             ? familyDisplayName
                             : $"{familyDisplayName} {faceName!.Trim()}";
 
                         if (displayToDwFamily.ContainsKey(displayName)) continue;
 
-                        // フルネーム逆引きマップで対応するDWファミリー名を探す
-                        if (fullNameToDwFamily.TryGetValue(displayName, out var dwFamily))
-                        {
-                            displayToDwFamily[displayName] = dwFamily;
-                        }
-                        else if (fullNameToDwFamily.TryGetValue(familyDisplayName, out var dwFamily2))
-                        {
-                            // フェイス込み名が見つからなければファミリー名で照合
-                            displayToDwFamily[displayName] = dwFamily2;
-                        }
+                        if (fullNameToDwFamily.TryGetValue(displayName, out var dwFam))
+                            displayToDwFamily[displayName] = dwFam;
+                        else if (fullNameToDwFamily.TryGetValue(familyDisplayName, out var dwFam2))
+                            displayToDwFamily[displayName] = dwFam2;
                         else
-                        {
-                            // どちらも見つからなければ表示名をそのまま使う（従来の挙動）
                             displayToDwFamily[displayName] = displayName;
-                        }
                     }
                 }
 
-                cachedDisplayToDwFamily = displayToDwFamily;
-                cachedFonts = [.. displayToDwFamily.Keys.OrderBy(x => x)];
+                var fonts = displayToDwFamily.Keys.OrderBy(x => x).ToArray();
+                return (displayToDwFamily, fonts);
             }
             catch
             {
-                cachedDisplayToDwFamily = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                cachedFonts = ["メイリオ"];
+                return (
+                    new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                    ["メイリオ"]
+                );
             }
         }
 
@@ -169,17 +154,22 @@ namespace KerningChangeFont
         {
             var drawDesc = effectDescription.DrawDescription;
 
-            var originalItem = Storage.GetItemRaw(effectDescription.SceneId, effectDescription.Layer);
-            if (originalItem == null) return PassThrough(drawDesc);
+            // ★ スナップショットの検索は effectDescription.Layer ではなく Storage.CurrentLayer で行う。
+            // CustomFontEffect は SimpleKerning のエフェクトチェーン内で呼ばれるため、
+            // effectDescription.Layer がタイムラインのレイヤー番号と一致しない（常に0になるなど）
+            // 可能性がある。SimpleKerning の Update（KerningPrefix）で正しいレイヤー番号を
+            // Storage.CurrentLayer に保存しているので、そちらを使う。
+            var snapshot = Storage.GetSnapshot(effectDescription.SceneId, Storage.CurrentLayer);
+            if (snapshot == null) return PassThrough(drawDesc);
 
-            string text = GetProp<string>(originalItem, "Text") ?? GetProp<string>(originalItem, "Serif") ?? "";
+            string text = snapshot.Text;
             if (string.IsNullOrEmpty(text)) return PassThrough(drawDesc);
 
             var inputTextOneLine = text.Replace("\r\n", "").Replace("\n", "").Replace("\r", "");
 
             int inputIndex = effectDescription.InputIndex;
             if (effectDescription.InputCount <= 1)
-                inputIndex = Storage.CurrentInputIndex.Value;
+                inputIndex = Storage.CurrentInputIndex;
 
             if (inputIndex < 0 || inputIndex >= Length(inputTextOneLine)) return PassThrough(drawDesc);
 
@@ -189,9 +179,17 @@ namespace KerningChangeFont
             var length = effectDescription.ItemDuration.Frame;
             var fps = effectDescription.FPS;
 
-            float fontSize = (float)(GetAnimValue(originalItem, "FontSize", frame, length, fps) ?? 50.0);
-            bool isBold = GetProp<bool>(originalItem, "IsBold");
-            bool isItalic = GetProp<bool>(originalItem, "IsItalic");
+            float fontSize = 50.0f;
+            if (snapshot.FontSizeAnim != null)
+            {
+                var m = snapshot.FontSizeAnim.GetType()
+                    .GetMethod("GetValue", [typeof(int), typeof(int), typeof(int)]);
+                if (m != null)
+                    fontSize = (float)Convert.ToDouble(m.Invoke(snapshot.FontSizeAnim, [frame, length, fps]));
+            }
+
+            bool isBold = snapshot.IsBold;
+            bool isItalic = snapshot.IsItalic;
 
             string targetFont = effectItem.Font;
             if (effectItem.IsRandomFont)
@@ -199,27 +197,24 @@ namespace KerningChangeFont
                 var interval = effectItem.Interval.GetValue(frame, length, fps) * fps;
                 int section = ((int)interval == 0) ? frame : frame / (int)interval;
                 var rand = new Random(new Random(section).Next());
-                if (cachedFonts != null && cachedFonts.Length > 0)
-                    targetFont = cachedFonts[rand.Next(cachedFonts.Length)];
+                var fonts = CachedFonts;
+                if (fonts.Length > 0)
+                    targetFont = fonts[rand.Next(fonts.Length)];
             }
 
-            using IDWriteFactory7 factory = DWrite.DWriteCreateFactory<IDWriteFactory7>();
             var fontWeight = isBold ? FontWeight.Bold : FontWeight.Normal;
             var fontStyle = isItalic ? FontStyle.Italic : FontStyle.Normal;
 
-            // キャッシュからDWファミリー名を一発で引く（毎フレームの総当たりなし）
-            string dwFamilyName = (cachedDisplayToDwFamily != null
-                && cachedDisplayToDwFamily.TryGetValue(targetFont, out var mapped))
+            string dwFamilyName = CachedDisplayToDwFamily.TryGetValue(targetFont, out var mapped)
                 ? mapped
                 : targetFont;
 
-            IDWriteTextFormat textFormat = CreateFormatSafe(factory, dwFamilyName, fontWeight, fontStyle, fontSize);
+            using IDWriteTextFormat textFormat = CreateFormatSafe(dwriteFactory, dwFamilyName, fontWeight, fontStyle, fontSize);
             textFormat.TextAlignment = Vortice.DirectWrite.TextAlignment.Center;
 
-            using var tempLayout = factory.CreateTextLayout(inputElem, textFormat, float.MaxValue, float.MaxValue);
+            using var tempLayout = dwriteFactory.CreateTextLayout(inputElem, textFormat, float.MaxValue, float.MaxValue);
             var metrics = tempLayout.Metrics;
-            using var textLayout = factory.CreateTextLayout(inputElem, textFormat, metrics.Width, metrics.Height);
-            textFormat.Dispose();
+            using var textLayout = dwriteFactory.CreateTextLayout(inputElem, textFormat, metrics.Width, metrics.Height);
 
             var cColor = effectItem.Color;
             using var brush = devices.DeviceContext.CreateSolidColorBrush(
@@ -231,11 +226,16 @@ namespace KerningChangeFont
             commandList = dc.CreateCommandList();
             disposer.Collect(commandList);
 
+            var lineMetricsArr = new LineMetrics[1];
+            textLayout.GetLineMetrics(lineMetricsArr, out int lineCount);
+            float baseline = lineCount > 0 ? lineMetricsArr[0].Baseline : metrics.Height * 0.8f;
+
             var prevTarget = dc.Target;
             dc.Target = commandList;
             dc.BeginDraw();
             dc.Clear(new Color4(0, 0, 0, 0));
-            var origin = new Vector2(-metrics.Width / 2f, -metrics.Height / 2f);
+            // ベースライン固定によるY位置のずれを fontSize/3 で補正
+            var origin = new Vector2(-metrics.Width / 2f, -baseline + fontSize / 3f);
             dc.DrawTextLayout(origin, textLayout, brush);
             dc.EndDraw();
 
@@ -244,9 +244,7 @@ namespace KerningChangeFont
 
             var bounds = devices.DeviceContext.GetImageLocalBounds(commandList);
             var xOffset = -(bounds.Left + bounds.Right) / 2f;
-            var yOffset = -(bounds.Top + bounds.Bottom) / 2f;
-
-            wrap.TransformMatrix = Matrix3x2.CreateTranslation(xOffset, yOffset);
+            wrap.TransformMatrix = Matrix3x2.CreateTranslation(xOffset, 0f);
             wrap.SetInput(0, commandList, true);
 
             return drawDesc;
@@ -277,26 +275,6 @@ namespace KerningChangeFont
             var si = new StringInfo(str);
             if ((uint)index >= (uint)si.LengthInTextElements) return "";
             return si.SubstringByTextElements(index, 1);
-        }
-
-        static T? GetProp<T>(object obj, string propName)
-        {
-            try { var p = obj.GetType().GetProperty(propName); return p != null && p.CanRead && p.GetValue(obj) is T t ? t : default; } catch { return default; }
-        }
-
-        static double? GetAnimValue(object obj, string propName, int frame, int length, int fps)
-        {
-            try
-            {
-                var p = obj.GetType().GetProperty(propName);
-                if (p == null || !p.CanRead) return null;
-                var v = p.GetValue(obj);
-                if (v is double d) return d;
-                var m = v?.GetType().GetMethod("GetValue", [typeof(int), typeof(int), typeof(int)]);
-                if (m != null) return Convert.ToDouble(m.Invoke(v, [frame, length, fps]));
-            }
-            catch { }
-            return null;
         }
 
         public void ClearInput() { input = null; }
