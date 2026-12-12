@@ -1,51 +1,48 @@
-using HarmonyLib;
 using System;
+using System.Diagnostics;
+using HarmonyLib;
+using YukkuriMovieMaker.Commons;
 using YukkuriMovieMaker.Plugin;
-using YukkuriMovieMaker.Player.Video;
 
 namespace KerningChangeFont
 {
     public class Main : IPlugin
     {
+        internal const string HarmonyId = "com.kerningchangefont.native";
+        private static bool _initialized;
+        private static Harmony? _harmony;
+
+        internal static Harmony? HarmonyInstance => _harmony;
+
         public string Name => "カスタムフォント(連携版)";
 
-        public Main()
+        static Main()
         {
-            var harmony = new Harmony("Test67.CustomFont");
-
-            var textOriginal = AccessTools.Method("YukkuriMovieMaker.Player.Video.Items.TextSource:UpdateResource");
-            var jimakuOriginal = AccessTools.Method("YukkuriMovieMaker.Player.Video.Items.JimakuSource:UpdateResource");
-            var itemPatch = AccessTools.Method(typeof(ItemPatch), nameof(ItemPatch.Transpiler));
-
-            if (textOriginal != null) harmony.Patch(textOriginal, transpiler: new HarmonyMethod(itemPatch));
-            if (jimakuOriginal != null) harmony.Patch(jimakuOriginal, transpiler: new HarmonyMethod(itemPatch));
-
-            Type? kerningType = null;
-            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
-            {
-                if (asm.GetName().Name == "SimpleKerningEffect")
-                {
-                    kerningType = asm.GetType("SimpleKerningEffect.Effects.SimpleKerningEffectProcessor");
-                    break;
-                }
-            }
-
-            if (kerningType != null)
-            {
-                var kerningUpdate = AccessTools.Method(kerningType, "Update");
-                var kerningPatch = AccessTools.Method(typeof(Main), nameof(KerningPrefix));
-                if (kerningUpdate != null)
-                    harmony.Patch(kerningUpdate, prefix: new HarmonyMethod(kerningPatch));
-            }
+            EnsureInitialized();
         }
 
-        public static void KerningPrefix(EffectDescription effectDescription)
+        public static void EnsureInitialized()
         {
-            // SimpleKerning側のeffectDescriptionは必ず正しいタイムラインLayerを持つ。
-            // CustomFontEffectはチェーン内で呼ばれるためeffectDescription.Layerが
-            // タイムラインLayerと一致しない可能性があるので、ここで正しい値を保存する。
-            Storage.CurrentInputIndex = effectDescription.InputIndex;
-            Storage.CurrentLayer = effectDescription.Layer;
+            if (_initialized)
+                return;
+
+            _initialized = true;
+            try
+            {
+                _harmony = new Harmony(HarmonyId);
+                KerningFontPatches.Apply(_harmony);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[KerningChangeFont] Initialization error: {ex}");
+                try
+                {
+                    Log.Default.Write("[KerningChangeFont] Initialization error", ex);
+                }
+                catch
+                {
+                }
+            }
         }
     }
 }

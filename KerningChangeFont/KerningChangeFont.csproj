@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
@@ -9,12 +9,10 @@
     <RepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\'))</RepoRoot>
     <PathMap>$(RepoRoot)=.</PathMap>
 
-    <!-- ① NuGetのDLL（= Harmony）をビルド出力にコピーさせる -->
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- ② Private を書かない（デフォルトtrue）→ 0Harmony.dll がビルド出力に出てくる -->
     <PackageReference Include="Lib.Harmony" Version="3.0.0-rc.8" />
   </ItemGroup>
 
@@ -31,11 +29,11 @@
       <HintPath>$(YMM4DirPath)Vortice.DirectX.dll</HintPath>
       <Private>false</Private>
     </Reference>
-    <Reference Include="Vortice.D3DCompiler.dll">
+    <Reference Include="Vortice.D3DCompiler">
       <HintPath>$(YMM4DirPath)Vortice.D3DCompiler.dll</HintPath>
       <Private>false</Private>
     </Reference>
-    <Reference Include="Vortice.DXGI.dll">
+    <Reference Include="Vortice.DXGI">
       <HintPath>$(YMM4DirPath)Vortice.DXGI.dll</HintPath>
       <Private>false</Private>
     </Reference>
@@ -67,17 +65,12 @@
       <HintPath>$(YMM4DirPath)Newtonsoft.Json.dll</HintPath>
       <Private>false</Private>
     </Reference>
-    <Reference Include="SimpleKerningEffect">
-      <HintPath>$(YMM4DirPath)user\plugin\SimpleKerningEffect\SimpleKerningEffect.dll</HintPath>
+    <Reference Include="MathNet.Numerics">
+      <HintPath>$(YMM4DirPath)MathNet.Numerics.dll</HintPath>
       <Private>false</Private>
-    </Reference>
-    <Reference Include="0Harmony">
-      <Aliases>HarmonyAliased</Aliases>
     </Reference>
   </ItemGroup>
 
-
-  <!-- ③ SkiaSharpのときと同じパターンで *.dll をまとめてコピー -->
   <Target Name="PostBuild" AfterTargets="PostBuildEvent">
     <Exec Command="if not exist &quot;$(YMM4DirPath)user\plugin\$(ProjectName)&quot; mkdir &quot;$(YMM4DirPath)user\plugin\$(ProjectName)&quot;" />
     <Exec Command="copy /Y &quot;$(TargetDir)*.dll&quot; &quot;$(YMM4DirPath)user\plugin\$(ProjectName)\&quot; &gt; NUL" />
